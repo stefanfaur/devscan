@@ -52,6 +52,30 @@ class ScanResult:
     roots: list[runner.RootResult] = field(default_factory=list)
 
 
+async def _drain_stderr(
+    proc: asyncio.subprocess.Process,
+    log: Log,
+    stderr_log_path: Path,
+) -> None:
+    """Stream subprocess stderr line by line into the findings log and to disk.
+
+    Devscan writes catalog-pull and scan progress to stderr; surfacing it live
+    is the only way the user sees activity during the (silent) ndjson-less
+    phases of a scan.
+    """
+    assert proc.stderr is not None
+    with stderr_log_path.open("w") as fh:
+        while True:
+            line = await proc.stderr.readline()
+            if not line:
+                break
+            text = line.decode("utf-8", errors="replace").rstrip("\n")
+            fh.write(text + "\n")
+            fh.flush()
+            if text:
+                log.write_line(text)
+
+
 async def tail_ndjson(
     path: Path,
     card: "RootCard",
@@ -119,19 +143,19 @@ class RootCardWidget(Static):
     """Single root progress card."""
 
     def __init__(self, card: RootCard) -> None:
-        super().__init__()
+        super().__init__(markup=False)
         self.card = card
 
     def render(self) -> str:
         badges = {"queued": "o", "scanning": "*", "done": "+", "error": "x"}
         badge = badges.get(self.card.status, "?")
         root_str = str(self.card.root)
-        if len(root_str) > 30:
-            root_str = "..." + root_str[-27:]
+        if len(root_str) > 38:
+            root_str = "..." + root_str[-35:]
         pkg_str = str(self.card.packages) if self.card.status != "queued" else "-"
         find_str = str(self.card.findings) if self.card.status != "queued" else "-"
-        phase = f" {self.card.phase}" if self.card.phase else ""
-        return f"{root_str:30} [{self.card.status:8} {badge}]  pkg {pkg_str:>3}  find {find_str:>3}{phase}"
+        phase = f"  {self.card.phase}" if self.card.phase else ""
+        return f"{badge} {self.card.status:<8} {root_str:<38}  pkg {pkg_str:>4}  find {find_str:>3}{phase}"
 
 
 class ScanScreen(Container):
@@ -201,7 +225,7 @@ class ReviewScreen(Container):
                     pkg = f.get("package_name", "?")
                     ver = f.get("version", "?")
                     src = f.get("source_file", "")
-                    yield Static(f"  [{sev}] {eco:6} {pkg}@{ver}  {src}")
+                    yield Static(f"  {sev:<8} {eco:<6}  {pkg}@{ver}  {src}", markup=False)
             if not any_yielded:
                 yield Static("  (none above threshold)")
 
@@ -302,15 +326,28 @@ class NowApp(App[int]):
                             )
                     else:
                         cmd = runner.build_scan_argv(self.cfg, root, out_dir)
-                        stdout_log = out_dir / "stdout.log"
-                        stderr_log = out_dir / "stderr.log"
+                        stderr_log_path = out_dir / "stderr.log"
+                        scan_started = dt.datetime.now()
+                        log.write_line(f"==> scanning {root}")
 
                         try:
-                            with stdout_log.open("w") as out_fh, stderr_log.open("w") as err_fh:
-                                proc = await asyncio.create_subprocess_exec(
-                                    *cmd, stdout=out_fh, stderr=err_fh,
-                                )
-                                exit_code = await proc.wait()
+                            proc = await asyncio.create_subprocess_exec(
+                                *cmd,
+                                stdout=asyncio.subprocess.DEVNULL,
+                                stderr=asyncio.subprocess.PIPE,
+                            )
+                            stderr_reader = asyncio.create_task(
+                                _drain_stderr(proc, log, stderr_log_path)
+                            )
+                            exit_code = await proc.wait()
+                            await stderr_reader
+
+                            elapsed = (dt.datetime.now() - scan_started).total_seconds()
+                            log.write_line(
+                                f"==> scan finished in {elapsed:.1f}s "
+                                f"(exit={exit_code})"
+                            )
+
                             summary_json = out_dir / "summary.json"
                             result = runner.summarize_root(
                                 self.cfg, root,
@@ -319,6 +356,7 @@ class NowApp(App[int]):
                                 None if summary_json.is_file() else "summary.json missing after scan",
                             )
                         except OSError as exc:
+                            log.write_line(f"==> spawn failed: {exc}")
                             result = runner.RootResult(
                                 root=root, exit_code=-1, summary_path=None,
                                 critical_or_high=0, transport_failed=True,
