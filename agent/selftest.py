@@ -217,6 +217,72 @@ def _step_runner_dry() -> None:
              runner.LOG_PATH, runner.LOCK_PATH, runner.REPORTS_ROOT) = saved
 
 
+def _step_now_dry() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        root = td_path / "proj"
+        root.mkdir()
+        slug = hashlib.sha1(str(root).encode()).hexdigest()[:12]
+        fixt_root = td_path / "fixt"
+        (fixt_root / slug).mkdir(parents=True)
+        (fixt_root / slug / "summary.json").write_text(json.dumps({
+            "scan_root": str(root),
+            "critical_or_high": 2,
+            "findings": [
+                {
+                    "severity": "critical", "ecosystem": "npm",
+                    "package_name": "evil-pkg", "version": "1.0.0",
+                    "catalog_id": "MAL-TEST",
+                    "source_file": str(root / "package-lock.json"),
+                    "evidence": "test",
+                },
+                {
+                    "severity": "high", "ecosystem": "pypi",
+                    "package_name": "shady", "version": "0.0.1",
+                    "catalog_id": "MAL-TEST",
+                    "source_file": str(root / "requirements.txt"),
+                    "evidence": "test",
+                },
+            ],
+        }))
+
+        cfg = config_mod.Config(
+            agent=config_mod.AgentConfig(
+                roots=[root], threshold="critical",
+                skip_osv=True, refresh_osv_each_run=False,
+            ),
+            schedule=config_mod.ScheduleConfig(kind="interval", seconds=3600),
+            notify=config_mod.NotifyConfig(
+                notification=False, sound=False,
+                sound_name="Glass", open_on_click="none",
+            ),
+        )
+
+        argv = runner.build_scan_argv(cfg, root, td_path / "out")
+        if argv[1] != "scan" or argv[2] != str(root):
+            raise AssertionError(f"unexpected build_scan_argv: {argv}")
+        if "--skip-osv" not in argv:
+            raise AssertionError(f"--skip-osv missing from argv: {argv}")
+        if "--refresh-osv" in argv:
+            raise AssertionError(f"--refresh-osv unexpectedly present: {argv}")
+
+        summary_json, err = runner.load_fixture(root, fixt_root)
+        if summary_json is None or err is not None:
+            raise AssertionError(f"load_fixture failed: {err}")
+
+        result = runner.summarize_root(cfg, root, summary_json, 0, None)
+        if result.transport_failed:
+            raise AssertionError("summarize_root should not mark fixture as transport-failed")
+        if len(result.findings) != 1:
+            raise AssertionError(
+                f"expected 1 filtered finding (critical only), got {len(result.findings)}"
+            )
+        if result.critical_or_high != 2:
+            raise AssertionError(
+                f"expected critical_or_high=2, got {result.critical_or_high}"
+            )
+
+
 def _step_notify_smoke() -> None:
     payload = notify.NotifyPayload(
         title="devscan title", body="devscan body",
@@ -240,6 +306,7 @@ _STEPS: list[tuple[str, callable]] = [  # type: ignore[type-arg]
     ("plist lint (all schedule kinds)", _step_plist),
     ("config validate + roundtrip", _step_config),
     ("runner dry-run with fixture", _step_runner_dry),
+    ("now helpers with fixture", _step_now_dry),
     ("notify dispatch (dry-run)", _step_notify_smoke),
 ]
 

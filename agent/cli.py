@@ -49,6 +49,18 @@ def _cmd_selftest(_args: argparse.Namespace) -> int:
     return selftest.main()
 
 
+def _cmd_now(args: argparse.Namespace) -> int:
+    from agent import config as cfg_mod
+    from agent import now
+    try:
+        cfg = cfg_mod.load()
+    except cfg_mod.ConfigError as exc:
+        print(f"agent config error: {exc}", file=sys.stderr)
+        return 1
+    fixture = Path(args.fixture) if getattr(args, "fixture", None) else None
+    return now.run(cfg, dry_run=getattr(args, "dry_run", False), fixture_dir=fixture)
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     if not (getattr(args, "from_launchd", False) or getattr(args, "force", False)):
         print(
@@ -75,6 +87,7 @@ _DISPATCH = {
     "run": _cmd_run,
     "show-last": _cmd_show_last,
     "selftest": _cmd_selftest,
+    "now": _cmd_now,
 }
 
 

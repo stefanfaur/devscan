@@ -60,19 +60,26 @@ def _passes_threshold(severity: str, threshold: str) -> bool:
     return severity == "critical"
 
 
+def build_scan_argv(cfg: Config, root: Path, out_dir: Path) -> list[str]:
+    """Build devscan scan command arguments for a root.
+
+    Caller controls stdio/stderr redirection.
+    """
+    cmd: list[str] = [str(DEVSCAN_BIN), "scan", str(root), "--out-dir", str(out_dir)]
+    if cfg.agent.skip_osv:
+        cmd.append("--skip-osv")
+    if cfg.agent.refresh_osv_each_run:
+        cmd.append("--refresh-osv")
+    return cmd
+
+
 def _scan_one(
+    cfg: Config,
     root: Path,
     out_dir: Path,
-    *,
-    skip_osv: bool,
-    refresh_osv: bool,
 ) -> tuple[int, Path | None, str | None]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    cmd: list[str] = [str(DEVSCAN_BIN), "scan", str(root), "--out-dir", str(out_dir)]
-    if skip_osv:
-        cmd.append("--skip-osv")
-    if refresh_osv:
-        cmd.append("--refresh-osv")
+    cmd = build_scan_argv(cfg, root, out_dir)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True)
     except OSError as exc:
@@ -85,38 +92,25 @@ def _scan_one(
     return proc.returncode, summary_json, None
 
 
-def _load_fixture(root: Path, fixture_dir: Path) -> tuple[Path | None, str | None]:
+def load_fixture(root: Path, fixture_dir: Path) -> tuple[Path | None, str | None]:
     fix = fixture_dir / _slug(root) / "summary.json"
     if not fix.is_file():
         return None, f"fixture not found: {fix}"
     return fix, None
 
 
-def _process_root(
+def summarize_root(
     cfg: Config,
     root: Path,
-    run_dir: Path,
-    *,
-    dry_run: bool,
-    fixture_dir: Path | None,
+    summary_json: Path | None,
+    exit_code: int,
+    err: str | None,
 ) -> RootResult:
-    if dry_run:
-        if fixture_dir is None:
-            return RootResult(
-                root=root, exit_code=-1, summary_path=None,
-                critical_or_high=0, transport_failed=True,
-                error="dry_run requires fixture_dir",
-            )
-        summary_json, err = _load_fixture(root, fixture_dir)
-        exit_code = 0 if summary_json else -1
-    else:
-        out_dir = run_dir / _slug(root)
-        exit_code, summary_json, err = _scan_one(
-            root, out_dir,
-            skip_osv=cfg.agent.skip_osv,
-            refresh_osv=cfg.agent.refresh_osv_each_run,
-        )
+    """Summarize a single root's scan result.
 
+    Called after spawn, whether from _scan_one (real) or fixture load (dry-run).
+    Handles both success and transport-failure paths.
+    """
     if summary_json is None:
         return RootResult(
             root=root, exit_code=exit_code, summary_path=None,
@@ -153,7 +147,31 @@ def _process_root(
     )
 
 
-def _write_state(run_started: dt.datetime, roots: list[RootResult]) -> None:
+def _process_root(
+    cfg: Config,
+    root: Path,
+    run_dir: Path,
+    *,
+    dry_run: bool,
+    fixture_dir: Path | None,
+) -> RootResult:
+    if dry_run:
+        if fixture_dir is None:
+            return RootResult(
+                root=root, exit_code=-1, summary_path=None,
+                critical_or_high=0, transport_failed=True,
+                error="dry_run requires fixture_dir",
+            )
+        summary_json, err = load_fixture(root, fixture_dir)
+        exit_code = 0 if summary_json else -1
+    else:
+        out_dir = run_dir / _slug(root)
+        exit_code, summary_json, err = _scan_one(cfg, root, out_dir)
+
+    return summarize_root(cfg, root, summary_json, exit_code, err)
+
+
+def write_state(run_started: dt.datetime, roots: list[RootResult]) -> None:
     transport_failed = [str(r.root) for r in roots if r.transport_failed]
     findings_present = any(r.findings for r in roots)
     summary_paths = [str(r.summary_path) for r in roots if r.summary_path is not None]
@@ -185,7 +203,7 @@ def _write_state(run_started: dt.datetime, roots: list[RootResult]) -> None:
     tmp.replace(STATE_PATH)
 
 
-def _append_log(record: dict) -> None:
+def append_log(record: dict) -> None:
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     with LOG_PATH.open("a") as f:
         f.write(json.dumps(record) + "\n")
@@ -237,7 +255,7 @@ def run_tick(cfg: Config, *, dry_run: bool = False, fixture_dir: Path | None = N
             for root in cfg.agent.roots
         ]
 
-        _write_state(run_started, roots)
+        write_state(run_started, roots)
 
         log_record = {
             "ts": run_started.isoformat(),
@@ -252,7 +270,7 @@ def run_tick(cfg: Config, *, dry_run: bool = False, fixture_dir: Path | None = N
                 for r in roots
             ],
         }
-        _append_log(log_record)
+        append_log(log_record)
 
         any_findings = any(r.findings for r in roots)
         if any_findings and cfg.notify.notification:
@@ -276,5 +294,6 @@ def run_tick(cfg: Config, *, dry_run: bool = False, fixture_dir: Path | None = N
 __all__ = [
     "RootResult", "run_tick",
     "EXIT_CLEAN", "EXIT_FINDINGS", "EXIT_TRANSPORT",
-    "REPORTS_ROOT", "STATE_PATH", "LOG_PATH", "LOCK_PATH",
+    "REPORTS_ROOT", "CACHE_DIR", "STATE_PATH", "LOG_PATH", "LOCK_PATH",
+    "build_scan_argv", "summarize_root", "load_fixture", "write_state", "append_log",
 ]

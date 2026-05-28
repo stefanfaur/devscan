@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 from collections import Counter
@@ -110,20 +111,39 @@ def _cache_fresh(path: Path) -> bool:
 def fetch_osv_zip(eco: str, cache_dir: Path, refresh: bool) -> bytes | None:
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / f"{eco}.zip"
-    if not refresh and _cache_fresh(cache_path):
-        info(f"  [{eco}] cache hit ({cache_path.stat().st_size:,} bytes)")
-        return cache_path.read_bytes()
+    etag_path = cache_dir / f"{eco}.zip.etag"
     url = OSV_URL.format(eco=eco)
-    info(f"  [{eco}] downloading {url}")
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    headers = {"User-Agent": USER_AGENT}
+    cached_etag = etag_path.read_text().strip() if etag_path.is_file() else ""
+    if not refresh and cache_path.is_file() and cached_etag:
+        headers["If-None-Match"] = cached_etag
+    info(f"  [{eco}] checking {url}")
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=180) as resp:
             data = resp.read()
+            new_etag = resp.headers.get("ETag", "")
+    except urllib.error.HTTPError as e:
+        if e.code == 304 and cache_path.is_file():
+            info(f"  [{eco}] unchanged (304), reusing {cache_path.stat().st_size:,} bytes")
+            return cache_path.read_bytes()
+        warn(f"  [{eco}] download failed: HTTP {e.code}")
+        if cache_path.is_file() and _cache_fresh(cache_path):
+            warn(f"  [{eco}] falling back to cached zip")
+            return cache_path.read_bytes()
+        return None
     except Exception as e:
         warn(f"  [{eco}] download failed: {e}")
+        if cache_path.is_file() and _cache_fresh(cache_path):
+            warn(f"  [{eco}] falling back to cached zip")
+            return cache_path.read_bytes()
         return None
     cache_path.write_bytes(data)
-    info(f"  [{eco}] cached {len(data):,} bytes")
+    if new_etag:
+        etag_path.write_text(new_etag)
+    elif etag_path.exists():
+        etag_path.unlink()
+    info(f"  [{eco}] downloaded {len(data):,} bytes")
     return data
 
 
@@ -519,6 +539,11 @@ def build_parser() -> argparse.ArgumentParser:
                                          "(expects <fixture>/<root-slug>/summary.json)")
     ag_sub.add_parser("show-last", help="open the most recent summary.txt")
     ag_sub.add_parser("selftest", help="run agent module unit checks")
+    now_p = ag_sub.add_parser("now", help="interactive on-demand scan with live TUI")
+    now_p.add_argument("--dry-run", action="store_true",
+                       help="skip scans; load fixture summary.json instead")
+    now_p.add_argument("--fixture", help="fixture root for --dry-run "
+                                         "(expects <fixture>/<root-slug>/summary.json)")
     ag.set_defaults(func=_dispatch_agent)
 
     return ap
